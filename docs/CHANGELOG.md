@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.28] - 2026-12-02
+
+### Updated
+
+- Updated `Cirreum.Communications.Email` to 1.0.114, which renames `EmailResult.CirreumelationId`
+  to `EmailResult.CorrelationId`. This provider does not set the property.
+
 ## [1.0.27] - 2026-11-29
 
 ### Updated
