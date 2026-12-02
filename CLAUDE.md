@@ -27,6 +27,16 @@ dotnet build Cirreum.Communications.Email.SendGrid.slnx --configuration Release 
 dotnet pack Cirreum.Communications.Email.SendGrid.slnx --configuration Release --no-build --output ./artifacts
 ```
 
+### Test
+Tests live in the dedicated `tests/Cirreum.Communications.Email.SendGrid.Tests.slnx` solution
+(xUnit + AwesomeAssertions), never in the main slnx:
+```bash
+dotnet test tests/Cirreum.Communications.Email.SendGrid.Tests.slnx
+```
+They drive `SendGridEmailService` through a real `SendGridClient` over a capturing
+`HttpMessageHandler` and assert on the JSON the SDK serializes, so they see what SendGrid
+would receive.
+
 ### Solution Structure
 - Use `Cirreum.Communications.Email.SendGrid.slnx` for all dotnet commands (not traditional .sln)
 - Main project: `src/Cirreum.Communications.Email.SendGrid/Cirreum.Communications.Email.SendGrid.csproj`

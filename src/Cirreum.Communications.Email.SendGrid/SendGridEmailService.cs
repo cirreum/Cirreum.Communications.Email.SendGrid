@@ -120,11 +120,7 @@ internal sealed class SendGridEmailService(
 				baseMsg = baseMsg with { To = [] }; // we'll add To via personalization
 				var sg = await this.BuildSendGridMessageAsync(baseMsg, includeTo: false, cancellationToken: cancellationToken);
 
-				foreach (var addr in chunk) {
-					sg.Personalizations.Add(new() {
-						Tos = [new SendGrid.Helpers.Mail.EmailAddress(addr.Address, addr.Name)]
-					});
-				}
+				sg.Personalizations = [.. chunk.Select(addr => this.CreatePersonalization(baseMsg, [addr], [], []))];
 
 				var response = await this.SendWithRetryAsync(() =>
 					sendGridClient.SendEmailAsync(sg, cancellationToken),
@@ -343,8 +339,11 @@ internal sealed class SendGridEmailService(
 			headers[kv.Key] = kv.Value;
 		}
 
+		// Headers and custom args are set on the message, not on a personalization: the SDK's
+		// AddHeader / AddCustomArg create a personalization of their own to hold the value, and
+		// that one carries no recipient.
 		foreach (var (k, v) in headers) {
-			m.AddHeader(k, v);
+			m.AddGlobalHeader(k, v);
 		}
 
 		// Categories
@@ -358,21 +357,18 @@ internal sealed class SendGridEmailService(
 
 		// Custom args
 		foreach (var kv in message.CustomArgs) {
-			m.AddCustomArg(kv.Key, kv.Value);
+			m.AddGlobalCustomArg(kv.Key, kv.Value);
 		}
 
 		// Idempotency
 		if (!string.IsNullOrWhiteSpace(message.IdempotencyKey)) {
-			m.AddHeader("Idempotency-Key", message.IdempotencyKey);
+			m.AddGlobalHeader("Idempotency-Key", message.IdempotencyKey);
 		}
 
-		// Template
+		// Template (its data travels on each personalization)
 		var templateId = this.ResolveTemplateId(message);
 		if (!string.IsNullOrWhiteSpace(templateId)) {
 			m.SetTemplateId(templateId);
-			if (message.TemplateData.Count > 0) {
-				m.SetTemplateData(message.TemplateData);
-			}
 		}
 
 		// Attachments
@@ -421,25 +417,9 @@ internal sealed class SendGridEmailService(
 
 		// Recipients
 		if (includeTo) {
-			var p = new Personalization {
-				Tos = [],
-				Ccs = [],
-				Bccs = []
-			};
-
-			foreach (var addr in message.To ?? []) {
-				p.Tos.Add(new SendGrid.Helpers.Mail.EmailAddress(addr.Address, addr.Name));
-			}
-
-			foreach (var addr in message.Cc ?? []) {
-				p.Ccs.Add(new SendGrid.Helpers.Mail.EmailAddress(addr.Address, addr.Name));
-			}
-
-			foreach (var addr in message.Bcc ?? []) {
-				p.Bccs.Add(new SendGrid.Helpers.Mail.EmailAddress(addr.Address, addr.Name));
-			}
-
-			m.Personalizations.Add(p);
+			m.Personalizations = [
+				this.CreatePersonalization(message, message.To ?? [], message.Cc ?? [], message.Bcc ?? [])
+			];
 		}
 
 		// Scheduled send
@@ -449,6 +429,35 @@ internal sealed class SendGridEmailService(
 
 		return m;
 	}
+
+	// Cc and Bcc stay null when empty: the mail-send API rejects an empty array.
+	private Personalization CreatePersonalization(
+		EmailMessage message,
+		IEnumerable<EmailAddress> to,
+		IEnumerable<EmailAddress> cc,
+		IEnumerable<EmailAddress> bcc) {
+
+		var p = new Personalization {
+			Tos = ToSendGridAddresses(to)
+		};
+
+		if (ToSendGridAddresses(cc) is { Count: > 0 } ccs) {
+			p.Ccs = ccs;
+		}
+
+		if (ToSendGridAddresses(bcc) is { Count: > 0 } bccs) {
+			p.Bccs = bccs;
+		}
+
+		if (message.TemplateData.Count > 0 && !string.IsNullOrWhiteSpace(this.ResolveTemplateId(message))) {
+			p.TemplateData = message.TemplateData;
+		}
+
+		return p;
+	}
+
+	private static List<SendGrid.Helpers.Mail.EmailAddress> ToSendGridAddresses(IEnumerable<EmailAddress> addresses)
+		=> [.. addresses.Select(a => new SendGrid.Helpers.Mail.EmailAddress(a.Address, a.Name))];
 
 	private static Dictionary<string, string> MapPriorityHeaders(EmailPriority p)
 		=> p switch {

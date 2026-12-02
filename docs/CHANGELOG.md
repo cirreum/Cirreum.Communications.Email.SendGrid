@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Every send failed with a `NullReferenceException` before anything reached SendGrid:
+  `SendEmailAsync` and both `SendBulkEmailAsync` overloads added recipients to a
+  personalization list the SendGrid SDK had not created. The list is now assigned.
+- A message with headers, custom args, an idempotency key, a priority or template data was
+  built with an extra personalization that carried those values and no recipient, which the
+  mail-send API rejects. Headers and custom args are now set on the message, and template
+  data on each recipient's personalization, so a shared-template bulk send delivers the
+  template data to every recipient.
+- Empty `Cc` and `Bcc` lists are no longer sent as empty arrays.
+
+  The repo's first test project (`tests/Cirreum.Communications.Email.SendGrid.Tests.slnx`)
+  covers the request each send path builds.
+
 ## [1.0.28] - 2026-12-02
 
 ### Updated
