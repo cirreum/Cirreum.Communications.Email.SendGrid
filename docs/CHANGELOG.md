@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.29] - 2026-12-02
+
 ### Fixed
 
 - Every send failed with a `NullReferenceException` before anything reached SendGrid:
