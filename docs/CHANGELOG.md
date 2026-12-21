@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Targets `net11.0` only. `net10.0` applications stay on 1.x. See [MIGRATION-v2.md](MIGRATION-v2.md).
+- On `Cirreum.Communications.Email` and `Cirreum.ServiceProvider` 2.0.
+- `IdempotencyKey` is no longer sent. It became an `Idempotency-Key` header on the email itself, which reached
+  the recipient; SendGrid does not deduplicate sends.
+- A cancelled send throws `OperationCanceledException`. It was returned as a failed result.
+- A `TemplateKey` that is not in the `TemplateMap` fails validation. The message was sent without a template.
+
+### Changed
+
+- The shared-message `SendBulkEmailAsync` checks each address. An invalid one is reported as a failed result,
+  with `validateOnly` too, and the message is sent to the others.
+- Both `SendBulkEmailAsync` overloads return their results in the order of their input.
+
+### Fixed
+
+- The shared-message `SendBulkEmailAsync` throws `ArgumentNullException` for a null message, not
+  `NullReferenceException`.
+- A message without a recipient returns a result whose `EmailAddress` is empty, not null.
+
 ## [1.0.30] - 2026-12-14
 
 ### Updated

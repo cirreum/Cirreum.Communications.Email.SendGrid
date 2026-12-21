@@ -4,7 +4,6 @@ using Cirreum.Communications.Email.Configuration;
 using Cirreum.Communications.Email.Logging;
 using Microsoft.Extensions.Logging;
 using SendGrid.Helpers.Mail;
-using System.Collections.Concurrent;
 using System.IO;
 
 internal sealed class SendGridEmailService(
@@ -27,13 +26,13 @@ internal sealed class SendGridEmailService(
 		// If From is empty, use instance DefaultFrom
 		var msg = this.EnsureFrom(message);
 
-		var errors = Validate(msg);
+		var errors = this.Validate(msg);
 		if (errors.Count > 0) {
 			if (logger.IsEnabled(LogLevel.Warning)) {
-				logger.LogWarning("{Header}: validation failed for primary To {To}: {Errors}", LogHeader, msg.To.FirstOrDefault().Address, string.Join("; ", errors));
+				logger.LogWarning("{Header}: validation failed for primary To {To}: {Errors}", LogHeader, PrimaryAddress(msg), string.Join("; ", errors));
 			}
 			return new EmailResult {
-				EmailAddress = msg.To.FirstOrDefault().Address,
+				EmailAddress = PrimaryAddress(msg),
 				Success = false,
 				ErrorMessage = "Validation failed",
 				ValidationErrors = errors
@@ -57,7 +56,8 @@ internal sealed class SendGridEmailService(
 					to.Address,
 					cancellationToken);
 			return await this.MapResponseAsync(result, to.Address, cancellationToken);
-		} catch (Exception ex) {
+		} catch (Exception ex) when (!cancellationToken.IsCancellationRequested) {
+			// A cancellation by the caller is thrown to the caller, not returned as a failed result.
 			if (logger.IsEnabled(LogLevel.Error)) {
 				logger.LogError(ex, "{Header}: Error sending to {To}", LogHeader, to.Address);
 			}
@@ -78,6 +78,8 @@ internal sealed class SendGridEmailService(
 		bool validateOnly = false,
 		CancellationToken cancellationToken = default) {
 
+		ArgumentNullException.ThrowIfNull(template);
+
 		var list = recipients?.ToList() ?? [];
 		if (list.Count == 0) {
 			throw new ArgumentException("Recipient list cannot be empty", nameof(recipients));
@@ -86,7 +88,7 @@ internal sealed class SendGridEmailService(
 		// Ensure From default
 		var frame = this.EnsureFrom(template);
 
-		var frameErrors = Validate(frame, validateTo: false);
+		var frameErrors = this.Validate(frame, validateTo: false);
 		if (frameErrors.Count > 0) {
 			if (logger.IsEnabled(LogLevel.Warning)) {
 				logger.LogWarning("{Header}: bulk frame validation failed: {Errors}", LogHeader, string.Join("; ", frameErrors));
@@ -100,19 +102,29 @@ internal sealed class SendGridEmailService(
 			return new EmailResponse(0, failed.Count, failed);
 		}
 
-		if (validateOnly) {
-			var ok = list.Select(r => new EmailResult {
-				EmailAddress = r.Address,
-				Success = true,
-				Provider = "SendGrid"
-			}).ToList();
-			return new EmailResponse(ok.Count, 0, ok);
+		// One slot per recipient, so the results come back in the order of the recipients. An invalid address
+		// fails on its own and is not sent; the others still are.
+		var results = new EmailResult[list.Count];
+		var valid = new List<int>(list.Count);
+		for (var i = 0; i < list.Count; i++) {
+			var address = list[i].Address;
+			if (string.IsNullOrWhiteSpace(address) || !EmailAddress.IsValidEmailAddress(address)) {
+				results[i] = new EmailResult {
+					EmailAddress = address ?? "",
+					Success = false,
+					ErrorMessage = "Validation failed",
+					ValidationErrors = [$"Invalid recipient address: '{address}'."]
+				};
+			} else if (validateOnly) {
+				results[i] = new EmailResult { EmailAddress = address, Success = true, Provider = "SendGrid" };
+			} else {
+				valid.Add(i);
+			}
 		}
 
-		var results = new List<EmailResult>(list.Count);
-
-		foreach (var chunk in list.Chunk(Math.Max(1, settings.BulkOptions.MaxBatchSize))) {
+		foreach (var indexes in valid.Chunk(Math.Max(1, settings.BulkOptions.MaxBatchSize))) {
 			cancellationToken.ThrowIfCancellationRequested();
+			var chunk = indexes.Select(i => list[i]).ToArray();
 
 			try {
 				// Build a single message with multiple personalization for efficiency
@@ -131,31 +143,35 @@ internal sealed class SendGridEmailService(
 				var msgId = GetMessageId(response);
 				var error = success ? null : await response.Body.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-				results.AddRange(chunk.Select(r => new EmailResult {
-					EmailAddress = r.Address,
-					Success = success,
-					MessageId = msgId,
-					ErrorMessage = error,
-					Provider = "SendGrid",
-					StatusCode = status,
-					RetryAfter = retryAfter
-				}));
+				foreach (var i in indexes) {
+					results[i] = new EmailResult {
+						EmailAddress = list[i].Address,
+						Success = success,
+						MessageId = msgId,
+						ErrorMessage = error,
+						Provider = "SendGrid",
+						StatusCode = status,
+						RetryAfter = retryAfter
+					};
+				}
 
-			} catch (Exception ex) {
+			} catch (Exception ex) when (!cancellationToken.IsCancellationRequested) {
 				if (logger.IsEnabled(LogLevel.Error)) {
 					logger.LogError(ex, "{Header}: error sending bulk chunk of size {Count}", LogHeader, chunk.Length);
 				}
-				results.AddRange(chunk.Select(r => new EmailResult {
-					EmailAddress = r.Address,
-					Success = false,
-					ErrorMessage = ex.Message,
-					Provider = "SendGrid"
-				}));
+				foreach (var i in indexes) {
+					results[i] = new EmailResult {
+						EmailAddress = list[i].Address,
+						Success = false,
+						ErrorMessage = ex.Message,
+						Provider = "SendGrid"
+					};
+				}
 			}
 		}
 
 		var sent = results.Count(r => r.Success);
-		var failedCount = results.Count - sent;
+		var failedCount = results.Length - sent;
 		return new EmailResponse(sent, failedCount, results);
 	}
 
@@ -170,36 +186,38 @@ internal sealed class SendGridEmailService(
 			throw new ArgumentException("Messages cannot be empty", nameof(messages));
 		}
 
-		var results = new ConcurrentBag<EmailResult>();
+		// One slot per message, so the results come back in the order of the messages.
+		var results = new EmailResult[list.Count];
 		int sent = 0, failed = 0;
 
 		await Parallel.ForEachAsync(
-			list,
+			Enumerable.Range(0, list.Count),
 			new ParallelOptions {
 				MaxDegreeOfParallelism = settings.BulkOptions.MaxConcurrency,
 				CancellationToken = cancellationToken
 			},
-			async (msg, token) => {
+			async (index, token) => {
+				var msg = list[index];
 				try {
 					var withFrom = this.EnsureFrom(msg);
-					var errors = Validate(withFrom);
+					var errors = this.Validate(withFrom);
 					if (errors.Count > 0) {
-						results.Add(new EmailResult {
-							EmailAddress = withFrom.To.FirstOrDefault().Address,
+						results[index] = new EmailResult {
+							EmailAddress = PrimaryAddress(withFrom),
 							Success = false,
 							ErrorMessage = "Validation failed",
 							ValidationErrors = errors
-						});
+						};
 						Interlocked.Increment(ref failed);
 						return;
 					}
 
 					if (validateOnly) {
-						results.Add(new EmailResult {
-							EmailAddress = withFrom.To.FirstOrDefault().Address,
+						results[index] = new EmailResult {
+							EmailAddress = PrimaryAddress(withFrom),
 							Success = true,
 							Provider = "SendGrid"
-						});
+						};
 						Interlocked.Increment(ref sent);
 						return;
 					}
@@ -216,22 +234,22 @@ internal sealed class SendGridEmailService(
 						withFrom.To.First().Address,
 						token);
 
-					results.Add(mapped);
+					results[index] = mapped;
 					if (mapped.Success) {
 						Interlocked.Increment(ref sent);
 					} else {
 						Interlocked.Increment(ref failed);
 					}
 
-				} catch (Exception ex) {
-					var target = msg.To.FirstOrDefault().Address ?? "<unknown>";
+				} catch (Exception ex) when (!token.IsCancellationRequested) {
+					var target = PrimaryAddress(msg);
 					logger.LogParallelBulkError(ex, LogHeader, target);
-					results.Add(new EmailResult { EmailAddress = target, Success = false, ErrorMessage = ex.Message, Provider = "SendGrid" });
+					results[index] = new EmailResult { EmailAddress = target, Success = false, ErrorMessage = ex.Message, Provider = "SendGrid" };
 					Interlocked.Increment(ref failed);
 				}
 			});
 
-		return new EmailResponse(sent, failed, [.. results]);
+		return new EmailResponse(sent, failed, results);
 	}
 
 	// ============================== Helpers ==============================
@@ -243,7 +261,11 @@ internal sealed class SendGridEmailService(
 		return message;
 	}
 
-	private static List<string> Validate(EmailMessage message, bool validateTo = true) {
+	// The address a result is reported under: the first To, or empty when there is none.
+	private static string PrimaryAddress(EmailMessage message) =>
+		message.To is { Count: > 0 } to ? to[0].Address ?? "" : "";
+
+	private List<string> Validate(EmailMessage message, bool validateTo = true) {
 		var errors = new List<string>();
 
 		if (validateTo && (message.To is null || message.To.Count == 0)) {
@@ -257,6 +279,12 @@ internal sealed class SendGridEmailService(
 
 		if (!hasContent && !hasTemplate) {
 			errors.Add("Either Text/Html content or TemplateKey/TemplateId must be provided.");
+		}
+
+		if (string.IsNullOrWhiteSpace(message.TemplateId)
+			&& !string.IsNullOrWhiteSpace(message.TemplateKey)
+			&& !settings.TemplateMap.ContainsKey(message.TemplateKey)) {
+			errors.Add($"TemplateKey '{message.TemplateKey}' is not in the TemplateMap.");
 		}
 
 		// Validate all recipients addresses
@@ -360,10 +388,7 @@ internal sealed class SendGridEmailService(
 			m.AddGlobalCustomArg(kv.Key, kv.Value);
 		}
 
-		// Idempotency
-		if (!string.IsNullOrWhiteSpace(message.IdempotencyKey)) {
-			m.AddGlobalHeader("Idempotency-Key", message.IdempotencyKey);
-		}
+		// IdempotencyKey is not sent: SendGrid does not deduplicate, and as a header it would only reach the recipient.
 
 		// Template (its data travels on each personalization)
 		var templateId = this.ResolveTemplateId(message);
@@ -532,7 +557,7 @@ internal sealed class SendGridEmailService(
 					}
 				}
 				return resp;
-			} catch (Exception ex) when (attempt < maxRetries) {
+			} catch (Exception ex) when (attempt < maxRetries && !cancellationToken.IsCancellationRequested) {
 				var delay = TimeSpan.FromSeconds(Math.Pow(2, Math.Min(attempt, MaxRetryBackoffExponent))) + TimeSpan.FromMilliseconds(Random.Shared.Next(JitterMinMs, JitterMaxMs));
 				logger.LogExceptionRetry(ex,
 					LogHeader, target, (int)delay.TotalMilliseconds, attempt + 1, maxRetries);

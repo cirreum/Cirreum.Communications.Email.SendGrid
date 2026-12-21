@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a .NET 10.0 library that provides SendGrid email functionality for the Cirreum communications framework. It implements the `IEmailService` interface and provides:
+This is a .NET 11.0 library that provides SendGrid email functionality for the Cirreum communications framework. It implements the `IEmailService` interface and provides:
 
 - Single email sending with validation and retry logic
 - Bulk email sending (shared template and personalized messages) 
@@ -59,8 +59,8 @@ would receive.
 
 ### Dependencies
 - SendGrid 9.29.3
-- Cirreum.Communications.Email 1.0.107 (provides base interfaces/types)
-- Cirreum.ServiceProvider 1.0.2
+- Cirreum.Communications.Email 2.0 (provides base interfaces/types)
+- Cirreum.ServiceProvider 2.0
 
 ### Configuration Structure
 - Global configuration via `SendGridEmailSettings` 

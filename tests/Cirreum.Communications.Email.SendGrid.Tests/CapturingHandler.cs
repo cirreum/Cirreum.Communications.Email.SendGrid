@@ -11,9 +11,15 @@ internal sealed class CapturingHandler : HttpMessageHandler {
 
 	public List<JsonElement> Bodies { get; } = [];
 
+	/// <summary>Runs as a request arrives, before it is answered.</summary>
+	public Action? OnSend { get; set; }
+
 	protected override async Task<HttpResponseMessage> SendAsync(
 		HttpRequestMessage request,
 		CancellationToken cancellationToken) {
+
+		this.OnSend?.Invoke();
+		cancellationToken.ThrowIfCancellationRequested();
 
 		var json = await request.Content!.ReadAsStringAsync(cancellationToken);
 		lock (this.Bodies) {

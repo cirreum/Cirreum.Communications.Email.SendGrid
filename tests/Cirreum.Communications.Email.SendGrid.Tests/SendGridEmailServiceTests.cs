@@ -110,7 +110,7 @@ public sealed class SendGridEmailServiceTests {
 		headers.GetProperty("X-Global").GetString().Should().Be("g");
 		headers.GetProperty("X-Message").GetString().Should().Be("m");
 		headers.GetProperty("X-Priority").GetString().Should().Be("1");
-		headers.GetProperty("Idempotency-Key").GetString().Should().Be("idem-1");
+		headers.TryGetProperty("Idempotency-Key", out _).Should().BeFalse("SendGrid does not deduplicate; the key would only reach the recipient");
 		body.GetProperty("custom_args").GetProperty("tenant").GetString().Should().Be("t1");
 	}
 
@@ -185,6 +185,124 @@ public sealed class SendGridEmailServiceTests {
 		this._handler.Bodies
 			.Select(b => ToAddresses(Personalizations(b).Should().ContainSingle().Subject).Should().ContainSingle().Subject)
 			.Should().BeEquivalentTo(["a@example.com", "b@example.com"]);
+	}
+
+	// --------------------------- Contract ---------------------------
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task SendBulkEmailAsync_SharedMessage_FailsAnInvalidAddressAndSendsToTheRest(bool validateOnly) {
+		var service = this.CreateService();
+		EmailAddress[] recipients = [new("a@example.com"), new("not an address"), new("c@example.com")];
+
+		var response = await service.SendBulkEmailAsync(PlainMessage(), recipients, validateOnly);
+
+		response.Results.Select(r => r.Success).Should().Equal(true, false, true);
+		response.Results[1].EmailAddress.Should().Be("not an address");
+		response.Sent.Should().Be(2);
+		response.Failed.Should().Be(1);
+		if (validateOnly) {
+			this._handler.Bodies.Should().BeEmpty();
+		} else {
+			Personalizations(this._handler.Bodies.Should().ContainSingle().Subject)
+				.Select(p => ToAddresses(p).Single()).Should().Equal("a@example.com", "c@example.com");
+		}
+	}
+
+	[Fact]
+	public async Task SendBulkEmailAsync_SharedMessage_NoValidAddress_SendsNothing() {
+		var service = this.CreateService();
+
+		var response = await service.SendBulkEmailAsync(PlainMessage(), [new EmailAddress("nope")]);
+
+		response.Failed.Should().Be(1);
+		this._handler.Bodies.Should().BeEmpty();
+	}
+
+	[Fact]
+	public async Task SendEmailAsync_Cancelled_Throws() {
+		var service = this.CreateService();
+		using var cancellation = new CancellationTokenSource();
+		cancellation.Cancel();
+
+		var act = () => service.SendEmailAsync(PlainMessage(new EmailAddress("to@example.com")), cancellation.Token);
+
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	[Fact]
+	public async Task SendEmailAsync_CancelledDuringTheRequest_Throws() {
+		using var cancellation = new CancellationTokenSource();
+		this._handler.OnSend = cancellation.Cancel;
+		var service = this.CreateService(s => s.MaxRetries = 2);
+
+		var act = () => service.SendEmailAsync(PlainMessage(new EmailAddress("to@example.com")), cancellation.Token);
+
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	[Fact]
+	public async Task SendBulkEmailAsync_SharedMessage_CancelledDuringTheRequest_Throws() {
+		using var cancellation = new CancellationTokenSource();
+		this._handler.OnSend = cancellation.Cancel;
+		var service = this.CreateService();
+
+		var act = () => service.SendBulkEmailAsync(PlainMessage(), [new EmailAddress("a@example.com")], cancellationToken: cancellation.Token);
+
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	[Fact]
+	public async Task SendBulkEmailAsync_IndividualMessages_CancelledDuringTheRequest_Throws() {
+		using var cancellation = new CancellationTokenSource();
+		this._handler.OnSend = cancellation.Cancel;
+		var service = this.CreateService();
+
+		var act = () => service.SendBulkEmailAsync([PlainMessage(new EmailAddress("a@example.com"))], cancellationToken: cancellation.Token);
+
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	[Fact]
+	public async Task SendEmailAsync_UnknownTemplateKey_FailsValidation() {
+		var service = this.CreateService();
+		var message = new EmailMessage { From = Sender, To = [new("to@example.com")], TemplateKey = "missing" };
+
+		var result = await service.SendEmailAsync(message);
+
+		result.Success.Should().BeFalse();
+		result.ValidationErrors.Should().ContainSingle().Which.Should().Contain("missing");
+		this._handler.Bodies.Should().BeEmpty();
+	}
+
+	[Fact]
+	public async Task SendBulkEmailAsync_IndividualMessages_ReturnsTheResultsInTheOrderOfTheMessages() {
+		var service = this.CreateService(s => s.BulkOptions.MaxConcurrency = 4);
+		EmailMessage[] messages = [.. Enumerable.Range(0, 8).Select(i => PlainMessage(new EmailAddress($"m{i}@example.com")))];
+
+		var response = await service.SendBulkEmailAsync(messages);
+
+		response.Results.Select(r => r.EmailAddress).Should().Equal(messages.Select(m => m.To[0].Address));
+	}
+
+	[Fact]
+	public async Task SendBulkEmailAsync_NullTemplate_ThrowsArgumentNullException() {
+		var service = this.CreateService();
+
+		var act = () => service.SendBulkEmailAsync((EmailMessage)null!, [new EmailAddress("a@example.com")]);
+
+		await act.Should().ThrowAsync<ArgumentNullException>();
+	}
+
+	[Fact]
+	public async Task SendEmailAsync_NoRecipient_ReturnsAnEmptyAddress() {
+		var service = this.CreateService();
+
+		var result = await service.SendEmailAsync(PlainMessage());
+
+		result.Success.Should().BeFalse();
+		result.EmailAddress.Should().BeEmpty();
 	}
 
 }
